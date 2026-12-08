@@ -1,0 +1,1602 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+	<script>(function () {
+var parent = window.parent;
+if (!parent || parent === window) return;
+function send(action, content) {
+try {
+parent.postMessage({ action: action, content: content }, '*');
+} catch (e) {}
+}
+send('pageStarted');
+var contentShown = false;
+var contentSent = false;
+var contentVia = null;
+var parsed = false;
+var loaded = false;
+function usesSdk() {
+return !!document.querySelector('script[src*="/sdk/v1/rosebud.js"]');
+}
+function sendContent() {
+if (contentShown && parsed && !contentSent && (loaded || !usesSdk())) {
+contentSent = true;
+send('firstContent', { via: contentVia });
+}
+}
+function markContent(via) {
+if (contentShown) return;
+contentShown = true;
+contentVia = via;
+sendContent();
+}
+function markInnerFrame() {
+try {
+var frames = document.getElementsByTagName('iframe');
+var pageArea = window.innerWidth * window.innerHeight;
+for (var i = 0; i < frames.length; i++) {
+var box = frames[i].getBoundingClientRect();
+if (pageArea > 0 && box.width * box.height >= pageArea * 0.3) {
+markContent('frame');
+return;
+}
+}
+} catch (e) {}
+}
+document.addEventListener('DOMContentLoaded', function () {
+parsed = true;
+markInnerFrame();
+sendContent();
+});
+var paintTiming = false;
+try {
+paintTiming = PerformanceObserver.supportedEntryTypes.indexOf('paint') >= 0;
+if (paintTiming) {
+new PerformanceObserver(function (list) {
+var entries = list.getEntries();
+for (var i = 0; i < entries.length; i++) {
+if (entries[i].name === 'first-contentful-paint') markContent('paint');
+}
+}).observe({ type: 'paint', buffered: true });
+}
+} catch (e) {
+paintTiming = false;
+}
+var wrapped = [];
+function restoreDraws() {
+for (var i = 0; i < wrapped.length; i++) wrapped[i][0][wrapped[i][1]] = wrapped[i][2];
+wrapped = [];
+}
+var canvasDraws = [
+[window.WebGLRenderingContext, ['drawArrays', 'drawElements']],
+[window.WebGL2RenderingContext, ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'drawRangeElements']],
+[window.CanvasRenderingContext2D, ['drawImage', 'fillText', 'strokeText', 'putImageData', 'stroke']]
+];
+for (var c = 0; c < canvasDraws.length; c++) {
+if (!canvasDraws[c][0] || !canvasDraws[c][0].prototype) continue;
+for (var d = 0; d < canvasDraws[c][1].length; d++) {
+(function (proto, name) {
+var original = proto[name];
+if (typeof original !== 'function') return;
+wrapped.push([proto, name, original]);
+proto[name] = function () {
+try {
+if (this.canvas && this.canvas.isConnected && this.canvas.getClientRects().length > 0) {
+restoreDraws();
+markContent('canvas');
+}
+} catch (e) {}
+return original.apply(this, arguments);
+};
+})(canvasDraws[c][0].prototype, canvasDraws[c][1][d]);
+}
+}
+window.addEventListener(
+'load',
+function () {
+loaded = true;
+send('runtimeLoaded');
+if (!paintTiming) markContent('load');
+sendContent();
+},
+{ once: true }
+);
+var failedFiles = [];
+document.addEventListener(
+'error',
+function (event) {
+var file = event && event.target;
+if (file && (file.tagName === 'SCRIPT' || file.tagName === 'LINK')) failedFiles.push(file);
+},
+true
+);
+function fetched(url) {
+try {
+return performance.getEntriesByName(url).length > 0;
+} catch (e) {
+return true;
+}
+}
+function hostOf(url) {
+var target = new window.URL(url, document.baseURI);
+return target.origin === window.location.origin ? 'self' : target.host;
+}
+function pendingFile() {
+var waiting = null;
+var files = document.querySelectorAll('script[src], link[rel~="stylesheet"][href]');
+for (var i = 0; i < files.length; i++) {
+var file = files[i];
+var url = file.tagName === 'LINK' ? file.href : file.src;
+if (!url || failedFiles.indexOf(file) >= 0 || fetched(url)) continue;
+if (file.noModule) continue;
+var kind = file.tagName === 'LINK' ? 'style' : file.async ? 'async' : 'script';
+if (kind !== 'async') return { kind: kind, host: hostOf(url) };
+if (!waiting) waiting = { kind: kind, host: hostOf(url) };
+}
+if (waiting) return waiting;
+var maps = document.querySelectorAll('script[type="importmap"]');
+for (var m = 0; m < maps.length; m++) {
+var imports = (JSON.parse(maps[m].textContent || '{}') || {}).imports || {};
+for (var name in imports) {
+if (name.charAt(name.length - 1) === '/') continue;
+var moduleUrl = new window.URL(String(imports[name]), document.baseURI).href;
+if (!fetched(moduleUrl)) return { kind: 'import', host: hostOf(moduleUrl) };
+}
+}
+return { kind: parsed ? 'none' : 'unknown', host: null };
+}
+var lastPending = null;
+function reportPending() {
+try {
+var pending = loaded ? { kind: 'none', host: null } : pendingFile();
+var key = pending.kind + ' ' + pending.host;
+if (key === lastPending) return;
+lastPending = key;
+send('loadPending', pending);
+} catch (e) {}
+}
+if (typeof window.setInterval === 'function') {
+var checks = 0;
+var pendingTimer = window.setInterval(function () {
+reportPending();
+if (loaded || ++checks >= 60) window.clearInterval(pendingTimer);
+}, 1000);
+}
+var master = 1;
+var gains = [];
+var playing = [];
+var media = null;
+var gameVolumes = null;
+var applied = null;
+var routed = null;
+var getVolume = null;
+var setVolume = null;
+var volumeLocked = false;
+var gameMuted = null;
+var appliedMuted = null;
+var getMuted = null;
+var setMuted = null;
+var spare = null;
+var own = null;
+function setGain(gain, value) {
+try {
+gain.gain.value = value === undefined ? master : value;
+} catch (e) {}
+}
+function liveGains() {
+var live = [];
+for (var i = 0; i < gains.length; i++) {
+if (gains[i].context.state !== 'closed') live.push(gains[i]);
+}
+gains = live;
+return live;
+}
+function addMasterGain(context) {
+var output = context.destination;
+var gain = context.createGain();
+setGain(gain);
+gain.connect(output);
+var forwarded = ['maxChannelCount', 'channelCount', 'channelCountMode', 'channelInterpretation'];
+for (var i = 0; i < forwarded.length; i++) {
+(function (name) {
+Object.defineProperty(gain, name, {
+configurable: true,
+get: function () {
+return output[name];
+},
+set: function (value) {
+output[name] = value;
+}
+});
+})(forwarded[i]);
+}
+gain.disconnect = function () {};
+Object.defineProperty(context, 'destination', {
+configurable: true,
+get: function () {
+return gain;
+}
+});
+liveGains().push(gain);
+}
+function isRouted(element) {
+return !!routed && routed.has(element);
+}
+function gameVolume(element) {
+var volume = gameVolumes.get(element);
+if (volume === undefined) {
+volume = getVolume.call(element);
+gameVolumes.set(element, volume);
+}
+return volume;
+}
+function playedScale(element) {
+return isRouted(element) ? 1 : master;
+}
+function isGameMuted(element) {
+var muted = gameMuted.get(element);
+if (muted === undefined) {
+muted = getMuted.call(element);
+gameMuted.set(element, muted);
+}
+return muted;
+}
+function applyVolume(element) {
+if (volumeLocked) {
+var path = own && own.routes.get(element);
+if (path) setGain(path.gain, gameVolume(element));
+var waiting = !!own && own.waiting.has(element);
+setMuted.call(element, isGameMuted(element) || playedScale(element) === 0 || waiting);
+appliedMuted.set(element, getMuted.call(element));
+} else {
+setVolume.call(element, gameVolume(element) * playedScale(element));
+applied.set(element, getVolume.call(element));
+}
+listen(element);
+}
+function checkedVolume(value) {
+if (!spare) spare = document.createElement('audio');
+setVolume.call(spare, value);
+return getVolume.call(spare);
+}
+function markRouted(element) {
+try {
+routed.set(element, true);
+if (media) applyVolume(element);
+} catch (e) {}
+}
+function controlsChangedVolume(element) {
+if (volumeLocked) return controlsChangedMuted(element);
+var played = getVolume.call(element);
+var last = applied.get(element);
+if (last === undefined) {
+if (gameVolumes.has(element)) gameVolumes.set(element, played);
+return;
+}
+if (Math.abs(played - last) < 1e-6) return;
+var scale = playedScale(element);
+gameVolumes.set(element, scale > 0 ? Math.min(1, played / scale) : played);
+applyVolume(element);
+}
+function controlsChangedMuted(element) {
+var muted = getMuted.call(element);
+var last = appliedMuted.get(element);
+if (last === undefined) {
+if (gameMuted.has(element)) gameMuted.set(element, muted);
+return;
+}
+if (muted === last) return;
+gameMuted.set(element, muted);
+applyVolume(element);
+}
+function onPlay(event) {
+try {
+if (event.target instanceof window.HTMLMediaElement) track(event.target);
+} catch (e) {}
+}
+function onVolumeChange(event) {
+try {
+if (event.target instanceof window.HTMLMediaElement) controlsChangedVolume(event.target);
+} catch (e) {}
+}
+function listen(target) {
+if (!target || typeof target.addEventListener !== 'function') return;
+target.addEventListener('play', onPlay, true);
+target.addEventListener('volumechange', onVolumeChange, true);
+if (own) target.addEventListener('loadstart', onLoadStart, true);
+}
+function track(element) {
+applyVolume(element);
+var still = [element];
+for (var i = 0; i < playing.length; i++) {
+if (playing[i] !== element && !playing[i].paused) still.push(playing[i]);
+}
+playing = still;
+if (!own) return;
+if (own.routes.has(element)) {
+wakeOwnContext(false);
+plug(element);
+} else if (canRoute(element)) {
+wakeOwnContext(true);
+if (wantsRoute(element)) routeSoon(element);
+}
+}
+function prepareSource(element, url) {
+if (!(element instanceof window.HTMLAudioElement)) return;
+own.readable.delete(element);
+var target = new window.URL(String(url), document.baseURI);
+var local = target.origin === window.location.origin;
+if (element.crossOrigin === null || own.cors.has(element)) {
+own.setCrossOrigin.call(element, local ? 'anonymous' : null);
+if (local) own.cors.set(element, true);
+else own.cors.delete(element);
+}
+var inline = target.protocol === 'data:' || target.protocol === 'blob:';
+own.readable.set(element, inline || element.crossOrigin !== null);
+}
+function onLoadStart(event) {
+try {
+var element = event.target;
+var url = element instanceof window.HTMLAudioElement && element.currentSrc;
+if (!url) return;
+var protocol = new window.URL(url).protocol;
+own.readable.set(element, protocol === 'data:' || protocol === 'blob:' || element.crossOrigin !== null);
+if (!element.paused && wantsRoute(element)) routeSoon(element);
+} catch (e) {}
+}
+function canRoute(element) {
+return (
+element instanceof window.HTMLAudioElement &&
+!isRouted(element) &&
+!own.tried.has(element) &&
+own.readable.get(element) === true
+);
+}
+function wantsRoute(element) {
+return master < 1 && canRoute(element);
+}
+function wakeOwnContext(create) {
+try {
+if (!own.context) {
+if (!create) return;
+own.context = new own.Context();
+own.context.addEventListener('statechange', routeWaiting);
+}
+if (own.context.state === 'running') return;
+var resumed = own.context.resume();
+if (resumed && typeof resumed.then === 'function') resumed.then(routeWaiting, function () {});
+} catch (e) {}
+}
+function onTap() {
+wakeOwnContext(false);
+}
+function routeWaiting() {
+for (var i = 0; i < playing.length; i++) {
+if (!playing[i].paused && wantsRoute(playing[i])) routeSoon(playing[i]);
+}
+}
+function routeSoon(element) {
+if (!own.context || own.context.state !== 'running' || own.waiting.has(element)) return;
+own.waiting.set(element, true);
+applyVolume(element);
+if (!element.paused && element.readyState >= 3) {
+routeLater(element);
+} else {
+element.addEventListener('playing', onPlaying);
+}
+}
+function onPlaying(event) {
+var element = event.target;
+try {
+element.removeEventListener('playing', onPlaying);
+} catch (e) {}
+routeLater(element);
+}
+function routeLater(element) {
+setTimeout(function () {
+try {
+route(element);
+} catch (e) {}
+}, 0);
+}
+function route(element) {
+own.waiting.delete(element);
+var source = null;
+try {
+if (own.context && own.context.state === 'running' && !element.paused && wantsRoute(element)) {
+own.tried.set(element, true);
+source = own.context.createMediaElementSource(element);
+}
+} catch (e) {}
+if (!source) return applyVolume(element);
+try {
+var gain = own.context.createGain();
+setGain(gain, gameVolume(element));
+own.routes.set(element, { source: source, gain: gain, plugged: false });
+element.addEventListener('pause', unplug);
+element.addEventListener('emptied', unplug);
+plug(element);
+} catch (e) {}
+}
+function plug(element) {
+var path = own.routes.get(element);
+if (!path || path.plugged) return;
+path.source.connect(path.gain);
+path.gain.connect(own.context.destination);
+path.plugged = true;
+}
+function unplug(event) {
+try {
+var element = event.target;
+var path = own.routes.get(element);
+if (!path || !path.plugged || !element.paused) return;
+path.source.disconnect();
+path.gain.disconnect();
+path.plugged = false;
+} catch (e) {}
+}
+function watchSources() {
+var setAttribute = media.setAttribute;
+if (typeof setAttribute === 'function') {
+media.setAttribute = function (name) {
+try {
+var key = String(name).toLowerCase();
+if (key === 'src') {
+prepareSource(this, arguments[1]);
+listen(this);
+} else if (key === 'crossorigin') own.cors.delete(this);
+} catch (e) {}
+return setAttribute.apply(this, arguments);
+};
+}
+var cloneNode = media.cloneNode;
+if (typeof cloneNode === 'function') {
+media.cloneNode = function () {
+var copy = cloneNode.apply(this, arguments);
+try {
+if (own.cors.has(this)) own.cors.set(copy, true);
+if (own.readable.has(this)) own.readable.set(copy, own.readable.get(this));
+listen(copy);
+} catch (e) {}
+return copy;
+};
+}
+var crossOrigin = Object.getOwnPropertyDescriptor(media, 'crossOrigin');
+Object.defineProperty(media, 'crossOrigin', {
+configurable: true,
+enumerable: crossOrigin.enumerable,
+get: crossOrigin.get,
+set: function (value) {
+try {
+own.cors.delete(this);
+} catch (e) {}
+crossOrigin.set.call(this, value);
+}
+});
+}
+function wrapAudio() {
+var Native = window.Audio;
+if (typeof Native !== 'function' || !Native.prototype) return;
+function RosebudAudio(src) {
+if (!(this instanceof RosebudAudio)) return Native.apply(this, arguments);
+var element =
+typeof Reflect === 'object' && Reflect.construct
+? Reflect.construct(Native, [], this.constructor)
+: new Native();
+if (src !== undefined) element.src = src;
+return element;
+}
+RosebudAudio.prototype = Native.prototype;
+try {
+if (Object.setPrototypeOf) Object.setPrototypeOf(RosebudAudio, Native);
+} catch (e) {}
+window.Audio = RosebudAudio;
+}
+var contextWrappers = [];
+function wrapAudioContext(name) {
+var Native = window[name];
+if (typeof Native !== 'function' || !Native.prototype) return;
+for (var i = 0; i < contextWrappers.length; i++) {
+if (contextWrappers[i][0] === Native) {
+window[name] = contextWrappers[i][1];
+return;
+}
+}
+function RosebudAudioContext() {
+if (!(this instanceof RosebudAudioContext)) return Native.apply(this, arguments);
+var context =
+typeof Reflect === 'object' && Reflect.construct
+? Reflect.construct(Native, arguments, this.constructor)
+: arguments.length
+? new Native(arguments[0])
+: new Native();
+try {
+addMasterGain(context);
+} catch (e) {}
+return context;
+}
+RosebudAudioContext.prototype = Native.prototype;
+try {
+if (Object.setPrototypeOf) Object.setPrototypeOf(RosebudAudioContext, Native);
+} catch (e) {}
+var createSource = Native.prototype.createMediaElementSource;
+if (typeof createSource === 'function' && routed) {
+Native.prototype.createMediaElementSource = function (element) {
+var node = createSource.apply(this, arguments);
+markRouted(element);
+return node;
+};
+}
+contextWrappers.push([Native, RosebudAudioContext]);
+window[name] = RosebudAudioContext;
+}
+function wrapMediaSourceNode() {
+var Native = window.MediaElementAudioSourceNode;
+if (typeof Native !== 'function' || !Native.prototype || !routed) return;
+function RosebudMediaElementAudioSourceNode(context, options) {
+if (!(this instanceof RosebudMediaElementAudioSourceNode)) return Native.apply(this, arguments);
+var node =
+typeof Reflect === 'object' && Reflect.construct
+? Reflect.construct(Native, arguments, this.constructor)
+: new Native(context, options);
+if (options) markRouted(options.mediaElement);
+return node;
+}
+RosebudMediaElementAudioSourceNode.prototype = Native.prototype;
+try {
+if (Object.setPrototypeOf) Object.setPrototypeOf(RosebudMediaElementAudioSourceNode, Native);
+} catch (e) {}
+window.MediaElementAudioSourceNode = RosebudMediaElementAudioSourceNode;
+}
+function applyMaster() {
+var live = liveGains();
+for (var i = 0; i < live.length; i++) setGain(live[i]);
+var still = [];
+for (var j = 0; j < playing.length; j++) {
+if (playing[j].paused) continue;
+still.push(playing[j]);
+try {
+applyVolume(playing[j]);
+} catch (e) {}
+}
+playing = still;
+if (own) routeWaiting();
+}
+try {
+if (typeof WeakMap === 'function') {
+gameVolumes = new WeakMap();
+applied = new WeakMap();
+routed = new WeakMap();
+gameMuted = new WeakMap();
+appliedMuted = new WeakMap();
+}
+wrapAudioContext('AudioContext');
+wrapAudioContext('webkitAudioContext');
+wrapMediaSourceNode();
+var mediaProto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+var volumeDescriptor = mediaProto && Object.getOwnPropertyDescriptor(mediaProto, 'volume');
+if (gameVolumes && volumeDescriptor && volumeDescriptor.get && volumeDescriptor.set && volumeDescriptor.configurable) {
+media = mediaProto;
+getVolume = volumeDescriptor.get;
+setVolume = volumeDescriptor.set;
+var userAgent = (window.navigator && window.navigator.userAgent) || '';
+var mutedDescriptor = Object.getOwnPropertyDescriptor(media, 'muted');
+if (
+/\b(iPhone|iPod)\b/.test(userAgent) &&
+mutedDescriptor &&
+mutedDescriptor.get &&
+mutedDescriptor.set &&
+mutedDescriptor.configurable
+) {
+volumeLocked = true;
+getMuted = mutedDescriptor.get;
+setMuted = mutedDescriptor.set;
+Object.defineProperty(media, 'muted', {
+configurable: true,
+enumerable: mutedDescriptor.enumerable,
+get: function () {
+return isGameMuted(this);
+},
+set: function (value) {
+try {
+gameMuted.set(this, !!value);
+applyVolume(this);
+} catch (e) {
+setMuted.call(this, value);
+}
+}
+});
+var Context = window.AudioContext || window.webkitAudioContext;
+var crossOriginDescriptor = Object.getOwnPropertyDescriptor(media, 'crossOrigin');
+if (
+Context &&
+window.HTMLAudioElement &&
+window.URL &&
+window.location &&
+crossOriginDescriptor &&
+crossOriginDescriptor.set &&
+crossOriginDescriptor.configurable
+) {
+own = {
+Context: Context,
+context: null,
+setCrossOrigin: crossOriginDescriptor.set,
+cors: new WeakMap(),
+readable: new WeakMap(),
+waiting: new WeakMap(),
+tried: new WeakMap(),
+routes: new WeakMap()
+};
+watchSources();
+wrapAudio();
+var taps = ['touchend', 'click', 'keydown'];
+for (var t = 0; t < taps.length; t++) window.addEventListener(taps[t], onTap, true);
+}
+}
+Object.defineProperty(media, 'volume', {
+configurable: true,
+enumerable: volumeDescriptor.enumerable,
+get: function () {
+return gameVolume(this);
+},
+set: function (value) {
+var volume;
+try {
+volume = checkedVolume(value);
+} catch (error) {
+if (spare) throw error;
+setVolume.call(this, value);
+volume = getVolume.call(this);
+}
+try {
+gameVolumes.set(this, volume);
+applyVolume(this);
+} catch (e) {}
+}
+});
+var play = media.play;
+if (typeof play === 'function') {
+media.play = function () {
+try {
+track(this);
+} catch (e) {}
+return play.apply(this, arguments);
+};
+}
+listen(document);
+var sources = ['src', 'srcObject', 'autoplay'];
+for (var i = 0; i < sources.length; i++) {
+(function (name) {
+var descriptor = Object.getOwnPropertyDescriptor(media, name);
+if (!descriptor || !descriptor.set || !descriptor.configurable) return;
+Object.defineProperty(media, name, {
+configurable: true,
+enumerable: descriptor.enumerable,
+get: descriptor.get,
+set: function (value) {
+if (own) {
+try {
+if (name === 'src') prepareSource(this, value);
+if (name === 'srcObject') own.readable.delete(this);
+} catch (e) {}
+}
+descriptor.set.call(this, value);
+try {
+listen(this);
+} catch (e) {}
+}
+});
+})(sources[i]);
+}
+var elementProto = window.Element && window.Element.prototype;
+var attachShadow = elementProto && elementProto.attachShadow;
+if (typeof attachShadow === 'function') {
+elementProto.attachShadow = function () {
+var root = attachShadow.apply(this, arguments);
+try {
+listen(root);
+} catch (e) {}
+return root;
+};
+}
+}
+window.addEventListener('message', function (event) {
+try {
+var data = event.data;
+if (event.source !== parent || !data || data.action !== 'setVolume' || !data.content) return;
+var volume = data.content.volume;
+if (typeof volume !== 'number' || volume !== volume) return;
+master = Math.min(1, Math.max(0, volume));
+applyMaster();
+} catch (e) {}
+});
+} catch (e) {}
+})();</script>
+	<script>/**
+ * Handles runtime-to-parent communication for universal game iframes.
+ *
+ * @listens window#message
+ * @param {MessageEvent} event - Message from parent window
+ */
+
+// Canvas recording configuration
+const CANVAS_RECORDING_FPS = 30;
+const CANVAS_RECORDING_MIME_TYPE = 'video/webm;codecs=vp9'; // VP9 provides better compression than VP8 while maintaining quality
+
+function isTrustedRosebudParentOrigin(origin) {
+    try {
+        const url = new URL(origin);
+        const isRosebudHost = url.hostname === 'rosebud.ai' || url.hostname.endsWith('.rosebud.ai');
+        const isLocalHost = ['localhost', '127.0.0.1', 'rosebudlocal.com'].includes(url.hostname);
+        return (
+            (isRosebudHost && url.protocol === 'https:') ||
+            (isLocalHost && ['http:', 'https:'].includes(url.protocol) && url.port === '5170')
+        );
+    } catch (_error) {
+        return false;
+    }
+}
+
+function getTrustedRosebudParentOrigin(referrer) {
+    try {
+        const origin = new URL(referrer).origin;
+        return isTrustedRosebudParentOrigin(origin) ? origin : null;
+    } catch (_error) {
+        return null;
+    }
+}
+
+function snapshotLocalStorage(storage) {
+    const snapshot = {};
+
+    for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        if (key !== null) snapshot[key] = storage.getItem(key);
+    }
+
+    return snapshot;
+}
+
+function initializeLocalStorageBridge() {
+    if (window.__rosebudLocalStorageBridgeInitialized) return;
+    if (new URLSearchParams(window.location.search).get('embed') !== 'ios') return;
+
+    const trustedParentOrigin = getTrustedRosebudParentOrigin(document.referrer);
+    if (!trustedParentOrigin || window.parent === window) return;
+
+    const originalLocalStorage = window.localStorage;
+    if (!originalLocalStorage) return;
+
+    function notifyParent() {
+        window.parent.postMessage(
+            {
+                action: 'localStorageChanged',
+                content: snapshotLocalStorage(originalLocalStorage),
+            },
+            trustedParentOrigin,
+        );
+    }
+
+    const bridgedLocalStorage = new Proxy(originalLocalStorage, {
+        get(target, property) {
+            const value = Reflect.get(target, property, target);
+            if (typeof value !== 'function') return value;
+
+            return (...args) => {
+                const result = value.apply(target, args);
+                if (['setItem', 'removeItem', 'clear'].includes(property)) notifyParent();
+                return result;
+            };
+        },
+        set(target, property, value) {
+            const result = Reflect.set(target, property, value, target);
+            notifyParent();
+            return result;
+        },
+        deleteProperty(target, property) {
+            target.removeItem(property);
+            notifyParent();
+            return true;
+        },
+    });
+
+    Object.defineProperty(window, 'localStorage', {
+        configurable: false,
+        get: () => bridgedLocalStorage,
+        set: () => console.warn('Attempt to overwrite localStorage blocked'),
+    });
+
+    window.addEventListener('message', (event) => {
+        if (
+            event.source !== window.parent ||
+            event.origin !== trustedParentOrigin ||
+            event.data?.action !== 'setLocalStorage' ||
+            typeof event.data.data !== 'object' ||
+            event.data.data === null ||
+            Array.isArray(event.data.data)
+        ) {
+            return;
+        }
+
+        originalLocalStorage.clear();
+        Object.entries(event.data.data).forEach(([key, value]) => {
+            if (typeof value === 'string') originalLocalStorage.setItem(key, value);
+        });
+    });
+
+    window.__rosebudLocalStorageBridgeInitialized = true;
+}
+
+initializeLocalStorageBridge();
+
+function initializePlayerActionTracking() {
+    let hasTrackedPlayerAction = false;
+    const trackedEvents = ['pointerdown', 'keydown', 'touchstart'];
+
+    function removePlayerActionListeners() {
+        trackedEvents.forEach((eventName) => {
+            window.removeEventListener(eventName, handlePlayerAction, true);
+        });
+    }
+
+    function handlePlayerAction(event) {
+        if (hasTrackedPlayerAction) return;
+        hasTrackedPlayerAction = true;
+
+        window.parent.postMessage(
+            {
+                action: 'playerAction',
+                content: {
+                    eventType: event.type,
+                },
+            },
+            '*',
+        );
+
+        removePlayerActionListeners();
+    }
+
+    trackedEvents.forEach((eventName) => {
+        window.addEventListener(eventName, handlePlayerAction, {
+            capture: true,
+            passive: true,
+        });
+    });
+}
+
+initializePlayerActionTracking();
+
+window.addEventListener('message', (event) => {
+
+    if (event.data.action === 'requestCanvasRecording') {
+        const requestId = event.data.requestId;
+        const action = event.data.recordingAction; // 'start' or 'stop'
+        
+        if (action === 'start') {
+            const canvas = document.querySelector('canvas');
+            if (!canvas) {
+                window.parent.postMessage({
+                    action: 'canvasRecordingResponse',
+                    content: { error: 'No canvas found' },
+                    requestId: requestId
+                }, '*');
+                return;
+            }
+
+            if (!canvas.captureStream) {
+                window.parent.postMessage({
+                    action: 'canvasRecordingResponse',
+                    content: { error: 'Canvas recording not supported' },
+                    requestId: requestId
+                }, '*');
+                return;
+            }
+
+            try {
+                const stream = canvas.captureStream(CANVAS_RECORDING_FPS);
+                
+                // Store recording state globally in iframe
+                // Note: Using window.canvasRecorder to maintain state across message events
+                // Alternative approaches would require more complex state management systems
+                // Clear any existing recorder to prevent namespace collisions
+                if (window.canvasRecorder) {
+                    window.canvasRecorder = null;
+                }
+                window.canvasRecorder = {
+                    mediaRecorder: null,
+                    chunks: [],
+                    requestId: requestId
+                };
+
+                const mediaRecorder = new MediaRecorder(stream, {
+                    mimeType: CANVAS_RECORDING_MIME_TYPE
+                });
+
+                mediaRecorder.ondataavailable = (event) => {
+                    if (event.data.size > 0) {
+                        window.canvasRecorder.chunks.push(event.data);
+                    }
+                };
+
+                mediaRecorder.onstop = () => {
+                    const blob = new Blob(window.canvasRecorder.chunks, { type: 'video/webm' });
+                    
+                    // Convert blob to base64 to send via postMessage
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                        window.parent.postMessage({
+                            action: 'canvasRecordingResponse',
+                            content: { 
+                                success: true, 
+                                videoData: reader.result,
+                                size: blob.size 
+                            },
+                            requestId: window.canvasRecorder.requestId
+                        }, '*');
+                        
+                        // Clean up
+                        stream.getTracks().forEach(track => track.stop());
+                        window.canvasRecorder = null;
+                    };
+                    reader.readAsDataURL(blob);
+                };
+
+                window.canvasRecorder.mediaRecorder = mediaRecorder;
+                mediaRecorder.start();
+
+                window.parent.postMessage({
+                    action: 'canvasRecordingResponse',
+                    content: { success: true, started: true },
+                    requestId: requestId
+                }, '*');
+
+            } catch (error) {
+                window.parent.postMessage({
+                    action: 'canvasRecordingResponse',
+                    content: { error: error.message },
+                    requestId: requestId
+                }, '*');
+            }
+        } else if (action === 'stop') {
+            if (window.canvasRecorder && window.canvasRecorder.mediaRecorder) {
+                window.canvasRecorder.mediaRecorder.stop();
+            } else {
+                window.parent.postMessage({
+                    action: 'canvasRecordingResponse',
+                    content: { error: 'No active recording' },
+                    requestId: requestId
+                }, '*');
+            }
+        }
+        return;
+    }
+
+    // Handle Screenshot Request
+    if (event.data && event.data.action === 'requestScreenshot') {
+        // Use requestAnimationFrame to capture the next available frame
+        requestAnimationFrame(() => {
+            let responseContent;
+            const targetWebpQuality = 0.7;
+            const targetJpegQuality = 0.5;
+
+            try {
+                const canvas = document.querySelector('canvas');
+                if (canvas) {
+                    // Try all formats and pick the smallest one.
+                    // Safari doesn't support WebP encoding and silently returns PNG,
+                    // so we need to compare all formats to get the best compression.
+                    const webpDataUrl = canvas.toDataURL('image/webp', targetWebpQuality);
+                    const jpegDataUrl = canvas.toDataURL('image/jpeg', targetJpegQuality);
+                    const pngDataUrl = canvas.toDataURL('image/png');
+
+                    // Find the smallest format
+                    const formats = [
+                        { url: webpDataUrl, size: webpDataUrl.length },
+                        { url: jpegDataUrl, size: jpegDataUrl.length },
+                        { url: pngDataUrl, size: pngDataUrl.length },
+                    ];
+                    formats.sort((a, b) => a.size - b.size);
+                    const smallest = formats[0];
+
+                    responseContent = {
+                        success: true,
+                        imageData: smallest.url
+                    };
+                } else {
+                    responseContent = {
+                        success: false,
+                        error: 'Canvas element not found inside iframe for screenshot.'
+                    };
+                }
+            } catch (error) {
+                const isTaintedCanvasError =
+                    error &&
+                    error.name === 'SecurityError' &&
+                    typeof error.message === 'string' &&
+                    error.message.toLowerCase().includes('tainted');
+
+                responseContent = {
+                    success: false,
+                    error: isTaintedCanvasError
+                        ? 'Canvas screenshot blocked because the canvas was tainted by a cross-origin image or video.'
+                        : 'Error capturing canvas screenshot inside iframe',
+                    message: error.message,
+                    stack: error.stack
+                };
+            }
+
+            // Send the response back to the parent window
+            if (event.source) {
+                event.source.postMessage(
+                    {
+                        action: 'screenshotResponse',
+                        content: responseContent,
+                    },
+                    event.origin,
+                );
+            } else {
+                // If we can't send the response, there's nothing we can do
+                // Don't log to console.error as it would appear as a runtime error
+            }
+        });
+
+        return;
+    }
+});
+
+/**
+ * @typedef {Object} ErrorData
+ * @property {string} message
+ * @property {string} source
+ * @property {number} lineNumber
+ * @property {number} columnNumber
+ * @property {string} stack
+ * @property {string} errorName
+ * @property {string} fullError
+ */
+
+/**
+ * Blanks secret-style URL parameter values. Games sometimes call an API with
+ * the creator's key in the URL, and error reports carry that URL to the editor,
+ * Rosie, and our error tracking.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function redactSecretUrlParams(text) {
+    if (typeof text !== 'string') return text;
+    // Any parameter whose name ends in a secret word (`key`, `app_key`,
+    // `X-Amz-Signature`, ...) after a delimiter: `?`, `&`, `;` (from `&amp;`)
+    // or `#`, raw, percent-encoded (`%3F`, `%26`, `%3B`, `%23`) or
+    // double-encoded (`%253F`, ...). The value ends at a separator of its own
+    // encoding level or an outer one, and runs through deeper-encoded data:
+    // after `=` it stops at a raw `&` or `#`; after `%3D` (a URL nested once)
+    // also at `%26` or `%23`; after `%253D` (nested twice) also at `%2526` or
+    // `%2523`.
+    // Keep in sync with Playground `src/common/canvases/redactSecretUrlParams.ts`.
+    return text.replace(
+        /((?:[?&;#]|%(?:25)?(?:3F|26|3B|23))[\w.-]*(?:key|token|secret|password|passwd|pwd|signature|sig|auth|credential|jwt|appid)=)[^&#\s"'<>\\]+|((?:[?&;#]|%(?:25)?(?:3F|26|3B|23))[\w.-]*(?:key|token|secret|password|passwd|pwd|signature|sig|auth|credential|jwt|appid)%3D)(?:(?!%2[36])[^&#\s"'<>\\])+|((?:[?&;#]|%(?:25)?(?:3F|26|3B|23))[\w.-]*(?:key|token|secret|password|passwd|pwd|signature|sig|auth|credential|jwt|appid)%253D)(?:(?!%2[36]|%252[36])[^&#\s"'<>\\])+/gi,
+        '$1$2$3[redacted]',
+    );
+}
+
+/**
+ * Redacts styled console segments. A secret split across segments, for
+ * example by `%c` between a parameter name and its value, is missed one
+ * segment at a time, so the joined text is the reference: when the redacted
+ * segments do not join to it, a match crossed a boundary and the segments are
+ * replaced by the redacted joined text as one unstyled segment.
+ * Keep in sync with Playground `src/common/canvases/redactSecretUrlParams.ts`.
+ *
+ * @param {Array<{ text?: string, css?: string }>} segments
+ * @returns {Array<{ text?: string, css?: string }>}
+ */
+function redactConsoleSegments(segments) {
+    const redacted = segments.map((segment) => ({
+        ...segment,
+        text: redactSecretUrlParams(segment?.text),
+        css: redactSecretUrlParams(segment?.css),
+    }));
+    const joinedText = redactSecretUrlParams(segments.map((segment) => segment?.text ?? '').join(''));
+    const redactedJoin = redacted.map((segment) => segment.text ?? '').join('');
+    return redactedJoin === joinedText ? redacted : [{ text: joinedText }];
+}
+
+/**
+ * Applies {@link redactSecretUrlParams} to the text fields of an error report.
+ *
+ * @template {Record<string, unknown>} T
+ * @param {T} content
+ * @returns {T}
+ */
+function redactErrorContent(content) {
+    const redacted = { ...content };
+    for (const field of ['message', 'source', 'stack', 'fullError']) {
+        redacted[field] = redactSecretUrlParams(redacted[field]);
+    }
+    if (Array.isArray(redacted.segments)) {
+        redacted.segments = redactConsoleSegments(redacted.segments);
+    }
+    return redacted;
+}
+
+/**
+ * Replaces blob URLs in text with readable file names for clearer error messages.
+ * Used by all error handlers to transform cryptic blob URLs.
+ *
+ * @param {string} text - Text containing blob URLs
+ * @returns {string} Text with blob URLs replaced by file names
+ */
+function mapBlobUrlsToFileNames(text) {
+    if (!text || !window.__blobToFileMap) return text;
+
+    let transformedText = text;
+    for (const [blobUrl, fileName] of Object.entries(window.__blobToFileMap)) {
+        transformedText = transformedText.replace(new RegExp(blobUrl, 'g'), fileName);
+    }
+
+    return transformedText;
+}
+
+/**
+ * Maps a single URL to its file name, handling exact and partial matches.
+ * Primarily used by onerror handler for the 'source' parameter.
+ *
+ * @param {string} url - URL to map to file name
+ * @returns {string} File name if found, otherwise original URL
+ */
+function mapUrlToFileName(url) {
+    if (!url || !window.__blobToFileMap) return url;
+
+    if (window.__blobToFileMap[url]) {
+        return window.__blobToFileMap[url];
+    }
+
+    for (const [blobUrl, fileName] of Object.entries(window.__blobToFileMap)) {
+        if (url.includes(blobUrl)) {
+            return fileName;
+        }
+    }
+
+    return url;
+}
+
+function truncateRuntimeConsoleText(text, limit = 2000) {
+    if (!text || text.length <= limit) return text;
+    return `${text.slice(0, limit)}... [truncated ${text.length - limit} chars]`;
+}
+
+function stringifyRuntimeConsoleArg(arg) {
+    if (arg instanceof Error) {
+        return arg.message;
+    }
+
+    if (typeof arg === 'string') {
+        return arg;
+    }
+
+    try {
+        return JSON.stringify(arg);
+    } catch (error) {
+        return String(arg);
+    }
+}
+
+// A secret parameter name and its `=` at the end of the text so far. The console puts a space
+// between arguments, so in `console.log('...?key=', key)` the key arrives apart from its name.
+// Keep in sync with Playground `src/common/canvases/redactSecretUrlParams.ts`.
+const SECRET_URL_PARAM_NAME_AT_END =
+    /(?:[?&;#]|%(?:25)?(?:3F|26|3B|23))[\w.-]*(?:key|token|secret|password|passwd|pwd|signature|sig|auth|credential|jwt|appid)(?:=|%3D|%253D)$/i;
+
+/**
+ * Joins console argument texts with spaces, after `prefix` when one is given. An argument that
+ * directly follows a secret parameter name and its `=` is the value passed on its own, so it
+ * becomes `[redacted]`.
+ * @param {string[]} texts
+ * @param {string} [prefix]
+ * @returns {string}
+ */
+function joinConsoleArgumentTexts(texts, prefix) {
+    let joined = prefix ?? '';
+    texts.forEach((text, index) => {
+        const separator = index === 0 && prefix === undefined ? '' : ' ';
+        const value = SECRET_URL_PARAM_NAME_AT_END.test(joined) ? '[redacted]' : text;
+        joined += separator + value;
+    });
+
+    return joined;
+}
+
+function formatRuntimeConsoleArgs(args) {
+    if (args.length === 0) return { message: '', segments: undefined };
+
+    const first = args[0];
+    if (typeof first !== 'string' || !first.includes('%')) {
+        return { message: joinConsoleArgumentTexts(args.map(stringifyRuntimeConsoleArg)), segments: undefined };
+    }
+
+    const segments = [];
+    let currentText = '';
+    let currentCss;
+    let argIdx = 1;
+
+    const flush = () => {
+        if (!currentText) return;
+        segments.push({ text: currentText, css: currentCss });
+        currentText = '';
+    };
+
+    for (let i = 0; i < first.length; i++) {
+        const ch = first[i];
+        if (ch !== '%' || i + 1 >= first.length) {
+            currentText += ch;
+            continue;
+        }
+
+        const code = first[i + 1];
+        if (code === '%') {
+            currentText += '%';
+            i++;
+            continue;
+        }
+        if (code === 'c' && argIdx < args.length) {
+            flush();
+            currentCss = String(args[argIdx++]);
+            i++;
+            continue;
+        }
+        if ((code === 's' || code === 'd' || code === 'i' || code === 'f' || code === 'o' || code === 'O') && argIdx < args.length) {
+            currentText += stringifyRuntimeConsoleArg(args[argIdx++]);
+            i++;
+            continue;
+        }
+        currentText += ch;
+    }
+    flush();
+
+    if (argIdx < args.length) {
+        const tailTexts = args.slice(argIdx).map(stringifyRuntimeConsoleArg);
+        const head = segments.map((s) => s.text).join('');
+        if (tailTexts.join(' ')) segments.push({ text: joinConsoleArgumentTexts(tailTexts, head).slice(head.length) });
+    }
+
+    const message = segments.map((s) => s.text).join('');
+    const hasStyledSegment = segments.some((s) => s.css);
+
+    return { message, segments: hasStyledSegment ? segments : undefined };
+}
+
+function postRuntimeConsoleEvent(level, args, kind = 'console') {
+    const error = args.find((arg) => arg instanceof Error);
+    const { message, segments } = formatRuntimeConsoleArgs(args);
+    const mappedMessage = mapBlobUrlsToFileNames(message);
+    const mappedSegments = segments?.map((segment) => ({
+        text: mapBlobUrlsToFileNames(segment.text),
+        css: segment.css,
+    }));
+    const stack = error?.stack ? mapBlobUrlsToFileNames(error.stack) : undefined;
+
+    window.parent.postMessage(
+        {
+            action: 'runtimeConsole',
+            content: redactErrorContent({
+                level,
+                kind,
+                message: truncateRuntimeConsoleText(mappedMessage),
+                segments: mappedSegments,
+                source: `console.${level}`,
+                lineNumber: 0,
+                columnNumber: 0,
+                stack: truncateRuntimeConsoleText(stack, 4000),
+                errorName: error?.name,
+                fullError: error?.toString(),
+                timestamp: new Date().toISOString(),
+            }),
+        },
+        '*',
+    );
+}
+
+['log', 'info', 'warn', 'error'].forEach((level) => {
+    const originalConsoleMethod = console[level];
+    console[level] = (...args) => {
+        originalConsoleMethod.apply(console, args);
+        postRuntimeConsoleEvent(level, args);
+    };
+});
+
+window.addEventListener('unhandledrejection', (event) => {
+    postRuntimeConsoleEvent('error', [event.reason || 'Unhandled promise rejection'], 'unhandled_rejection');
+});
+
+function formatBrowserDialogFailureMessage(method, args, error) {
+    const userMessage = args.length > 0 ? String(args[0]) : '';
+    const nativeMessage = error instanceof Error && error.message ? error.message : '';
+    const fallbackMessage = `${method}() could not run in the preview`;
+    const diagnosticMessage = nativeMessage || fallbackMessage;
+
+    return userMessage ? `${diagnosticMessage}: ${userMessage}` : diagnosticMessage;
+}
+
+function postBrowserDialogFailureEvent(method, args, error) {
+    postRuntimeConsoleEvent('error', [formatBrowserDialogFailureMessage(method, args, error)]);
+}
+
+// Preview iframes omit allow-modals, so browsers can suppress dialog APIs by
+// returning fallback values instead of throwing. Surface those calls explicitly.
+['alert', 'confirm', 'prompt'].forEach((method) => {
+    const original = window[method];
+    if (typeof original !== 'function') return;
+    window[method] = function (...args) {
+        try {
+            const result = original.apply(window, args);
+            postBrowserDialogFailureEvent(method, args);
+            return result;
+        } catch (error) {
+            postBrowserDialogFailureEvent(method, args, error);
+            throw error;
+        }
+    };
+});
+
+// Capture browser-emitted reports (deprecations, other interventions) that don't flow
+// through window.console and would otherwise only appear in DevTools.
+if (typeof ReportingObserver === 'function') {
+    try {
+        const reportingObserver = new ReportingObserver(
+            (reports) => {
+                for (const report of reports) {
+                    const body = report.body || {};
+                    let message = body.message || body.reason || `Browser ${report.type} report`;
+                    if (body.sourceFile) {
+                        const mappedSource = mapUrlToFileName(body.sourceFile);
+                        const location = body.lineNumber ? `:${body.lineNumber}` : '';
+                        message += ` (${mappedSource}${location})`;
+                    }
+                    postRuntimeConsoleEvent('warn', [`[${report.type}] ${message}`]);
+                }
+            },
+            { buffered: true, types: ['intervention', 'deprecation'] },
+        );
+        reportingObserver.observe();
+    } catch (_error) {
+        // ReportingObserver not supported in this environment; safe to skip.
+    }
+}
+
+/**
+ * Captures uncaught JavaScript runtime errors and syntax errors.
+ * Automatically triggered by browser when JS errors occur.
+ *
+ * HANDLES: Runtime exceptions that bubble up to window level
+ * vs console.error: Explicit logging calls
+ * vs error event: Resource loading failures
+ *
+ * @param {string} message - Error message
+ * @param {string} source - Script URL where error occurred
+ * @param {number} lineno - Line number
+ * @param {number} colno - Column number
+ * @param {Error} error - Error object with stack trace
+ */
+window.onerror = (message, source, lineno, colno, error) => {
+    const mappedSource = mapUrlToFileName(source);
+    const mappedMessage = mapBlobUrlsToFileNames(message);
+    const mappedStack = error?.stack ? mapBlobUrlsToFileNames(error.stack) : undefined;
+
+    window.parent.postMessage(
+        {
+            action: 'codeError',
+            /** @type {ErrorData} */
+            content: redactErrorContent({
+                message: mappedMessage,
+                source: mappedSource,
+                lineNumber: lineno,
+                columnNumber: colno,
+                stack: mappedStack,
+                errorName: error?.name,
+                fullError: error?.toString(),
+            }),
+        },
+        '*',
+    );
+};
+
+/**
+ * A module script's error event only says that its module graph failed to load, and the
+ * browser fires it at the entry script even when the file that failed is one of its imports,
+ * for example a CDN import that the player's network blocks. Naming the entry alone sends
+ * Rosie to fix a file that is fine, so the report says the failure may be in an import.
+ *
+ * It does not try to name the import that failed. Re-scanning and re-fetching the imports, and
+ * reading the browser's resource timing, were both tried: neither can tie a failed request to
+ * this module graph reliably, and a wrong name sends Rosie to fix a healthy file. The browser's
+ * own report of an HTTP error on the failed file (see the resource timing observer below) still
+ * names HTTP failures. The legacy Playground `ScriptsLoader-MultiFile.js` posts the same line.
+ */
+const rosebudModuleLoadErrors = (() => {
+    /** @param {Element} target */
+    function isModuleScript(target) {
+        return target?.tagName === 'SCRIPT' && target.type === 'module';
+    }
+
+    /** @param {string} url */
+    function displayUrl(url) {
+        const mapped = mapUrlToFileName(url);
+        if (mapped !== url) return mapped;
+        try {
+            const pageDirectory = new URL('.', document.baseURI).href;
+            return url.startsWith(pageDirectory) ? url.slice(pageDirectory.length) : url;
+        } catch (_error) {
+            return url;
+        }
+    }
+
+    /**
+     * @param {HTMLScriptElement} script The module script whose error event fired.
+     * @returns {string}
+     */
+    function describeModuleLoadError(script) {
+        const entryName = script.src ? displayUrl(script.src) : 'An inline module script';
+        return (
+            `Module load error: ${entryName} or one of the files it imports failed to load. ` +
+            `The failing file may be an import, such as a CDN URL in the import map, rather than ${script.src ? entryName : 'the script itself'}.`
+        );
+    }
+
+    return { isModuleScript, describeModuleLoadError };
+})();
+
+/**
+ * Captures resource loading errors that window.onerror misses.
+ * Only processes events where event.error is null (resource failures).
+ *
+ * HANDLES: Resource loading failures (404 scripts, CSS failures)
+ * vs window.onerror: JavaScript runtime exceptions
+ * vs console.error: Explicit logging calls
+ *
+ * @listens window#error
+ * @param {ErrorEvent} event - Error event (event.error=null for resource errors)
+ */
+window.addEventListener(
+    'error',
+    /** @param {ErrorEvent} event */
+    (event) => {
+        // If event.error exists this is a normal runtime exception, window.onerror should handle it
+        if (event.error) return;
+        event.preventDefault();
+
+        const target = event?.target;
+        const source = event.filename || target?.src || target?.href || '';
+        const mappedSource = mapUrlToFileName(source);
+
+        const postResourceError = (message, fullError) => {
+            let mappedMessage = mapBlobUrlsToFileNames(message);
+
+            if (target?.baseURI) mappedMessage += `\n\nevent.target.baseURI:\n${target.baseURI}`;
+
+            if (target?.outerHTML) mappedMessage += `\n\nevent.target.outerHTML:\n${target.outerHTML}`;
+
+            if (target?.error?.message) mappedMessage += `\n\nevent.target.error:\n${target.error.message}`;
+
+            window.parent.postMessage(
+                {
+                    action: 'codeError',
+                    /** @type {ErrorData} */
+                    content: redactErrorContent({
+                        message: mappedMessage,
+                        source: mappedSource,
+                        lineNumber: event.lineno || 0,
+                        columnNumber: event.colno || 0,
+                        stack: undefined,
+                        errorName: 'ResourceError',
+                        fullError,
+                    }),
+                },
+                '*',
+            );
+        };
+
+        if (!event.message && rosebudModuleLoadErrors.isModuleScript(target)) {
+            postResourceError(
+                rosebudModuleLoadErrors.describeModuleLoadError(target),
+                'A module or one of its imports failed to load',
+            );
+            return;
+        }
+
+        postResourceError(
+            event.message || `Resource load error: ${target?.src || target?.href || 'Unknown'}`,
+            event.message || 'Resource failed to load',
+        );
+    },
+    true, // capture phase—needed to catch load errors
+);
+
+/**
+ * A game checks for a file that may not exist yet, such as a video clip the
+ * user has not made, by fetching it with this query parameter. Its absence is
+ * expected, so it is not reported as an error.
+ */
+const OPTIONAL_FILE_PARAM = 'rosebud-optional';
+
+/** @param {string} url */
+function isOptionalFileCheck(url) {
+    try {
+        return new URL(url).searchParams.has(OPTIONAL_FILE_PARAM);
+    } catch (_error) {
+        return false;
+    }
+}
+
+// Also monitor Performance API for resource timing
+if (window.PerformanceObserver) {
+    const observer = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+            // Check for failed resource loads (HTTP 4xx/5xx errors only)
+            if (entry.entryType === 'resource' && entry.responseStatus >= 400 && !isOptionalFileCheck(entry.name)) {
+                // Redact first: a secret value may contain `/`, so the last
+                // segment alone can hold part of it without its parameter name.
+                const resourceUrl = redactSecretUrlParams(entry.name);
+                // Extract just the filename from the full URL
+                const urlParts = resourceUrl.split('/');
+                const filename = urlParts[urlParts.length - 1];
+
+                const message = `Resource failed to load (${entry.responseStatus}): ${filename}`;
+
+                window.parent.postMessage(
+                    {
+                        action: 'codeError',
+                        content: redactErrorContent({
+                            message: message,
+                            source: entry.name,
+                            lineNumber: 0,
+                            columnNumber: 0,
+                            stack: `Failed to load resource from: ${entry.name}\nStatus: ${entry.responseStatus || 'Network Error'}`,
+                            errorName: 'ResourceLoadError',
+                            fullError: `${message}\nURL: ${entry.name}`,
+                        }),
+                    },
+                    '*',
+                );
+            }
+        }
+    });
+
+    observer.observe({ entryTypes: ['resource'] });
+}
+</script>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>The Shepherd Who Cried Wolf</title>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700&family=Alegreya:wght@400;700&display=swap" />
+    <link rel="stylesheet" href="./style.css" />
+    <!--
+      Rosebud defaults disable accidental selection, context menus, tap highlights,
+      and native dragging during gameplay while preserving text editing. Most games
+      need no customization.
+    -->
+    <link rel="stylesheet" href="./rosebud/game-defaults.css" />
+    <script src="./rosebud/game-defaults.js" defer></script>
+    <script type="importmap">
+      {
+        "imports": {}
+      }
+    </script>
+    <style>
+      html, body, #game-container { width: 100%; height: 100%; margin: 0; padding: 0; background: #050505; overflow: hidden; }
+      body { touch-action: none; font-family: system-ui, sans-serif; }
+      canvas { display: block; }
+    </style>
+  </head>
+  <body>
+    <div id="game-container"></div>
+    <script src="https://rosebud.ai/sdk/v1/rosebud.js"></script>
+    <script type="module" src="main.js"></script>
+    <script>window.ProgressLogger = class ProgressLogger {
+    static logProgress(eventName, eventData) {
+        window.parent.postMessage({ action: 'logProgress', content: { eventName, eventData } }, '*');
+    }
+};
+</script>
+  </body>
+</html>
